@@ -35,9 +35,12 @@ class Scheme:
     """levels {id: Ex}, branches [(from, weight, to)], from = -1 is the
     entry (resonance) state at e_entry; level 0 is the ground state."""
 
-    def __init__(self, levels: dict, branches: list, e_entry: float, free=None):
+    def __init__(self, levels: dict, branches: list, e_entry: float, free=None, extra_gammas=None):
         """free: nodes whose branchings are fitted (default: every level with
-        >1 branch); the others stay at their given weights."""
+        >1 branch); the others stay at their given weights. extra_gammas:
+        {level: [E, ...]} photons emitted when a cascade ends on that level
+        (e.g. 0.511 + 0.511 for a 0+ -> 0+ pair decay; isotropic, uncorrelated)."""
+        self.extra = extra_gammas or {}
         self.ex = dict(levels)
         self.ex[-1] = e_entry
         self.ex.setdefault(0, 0.0)
@@ -53,6 +56,7 @@ class Scheme:
     def _walk(self, node, gam, used):
         if node == 0 or node not in self.out:      # ground state, or a level whose decay emits no gamma
             # (e.g. a 0+ -> 0+ E0 pair decay; levels listed without branches end the cascade silently)
+            gam = gam + list(self.extra.get(node, []))
             self.paths.append((sorted(gam, reverse=True), used))
             return
         for i, (to, _) in enumerate(self.out[node]):
@@ -154,13 +158,15 @@ class Fitter:
     """Parameters: [branching logits..., log N, dz]."""
 
     def __init__(self, scheme: Scheme, templates: Templates, z_weights, heads, masks=None, fit_dz=True,
-                 kappa=None, err_scale=1.0, shape_only=()):
+                 kappa=None, err_scale=1.0, shape_only=(), background=None):
         """kappa: {head: scale} -> negative-binomial likelihood with variance
         mu + (kappa * ensemble sd of mu)^2 (emulator uncertainty, scale
         calibrated on validation runs). err_scale: multiplies the returned
         covariance by err_scale^2 (residual over-confidence from heads that
         share events, calibrated by closure tests)."""
         self.sc, self.tp, self.heads = scheme, templates, list(heads)
+        self.bkg = {h: torch.as_tensor(np.asarray(v, float), dtype=torch.float64)
+                    for h, v in (background or {}).items()}      # fixed additive background per head
         self.shape_only = set(shape_only)     # heads normalised to the data (multinomial): shape information only
         self.kappa = kappa or {}
         self.err_scale = err_scale
@@ -195,7 +201,10 @@ class Fitter:
             mu = self.mu(x)
         tot = 0.0
         for h in self.heads:
-            m, n = mu[h].clamp(min=1e-12), data[h]
+            m, n = mu[h], data[h]
+            if h in self.bkg:
+                m = m + self.bkg[h]
+            m = m.clamp(min=1e-12)
             msk = self.masks.get(h)
             if h in self.shape_only:
                 sel = (lambda v: v[msk]) if msk is not None else (lambda v: v)
@@ -239,6 +248,30 @@ class Fitter:
     def _at_bound(x, bounds):
         return any((lo is not None and xi <= lo + 1e-6) or (hi is not None and xi >= hi - 1e-6)
                    for xi, (lo, hi) in zip(x, bounds))
+
+    def derived_values(self, x):
+        fr = self.sc.fractions(torch.as_tensor(x[:self.nb], dtype=torch.float64))
+        v = [fr[n].numpy() for n in self.sc.free_nodes] + [np.exp([x[self.nb]])]
+        if self.fit_dz:
+            v.append(np.asarray(x[self.nb + 1:]))
+        return np.concatenate(v)
+
+    def log_posterior_fn(self, data, temper=1.0, dz_max=4.0):
+        """log posterior for MCMC: tempered likelihood, flat Dirichlet prior on
+        each free node's fractions (in logit space: sum log f), flat in log N,
+        flat dz in [-dz_max, dz_max]."""
+        data = {h: torch.as_tensor(np.asarray(data[h], float), dtype=torch.float64) for h in self.heads}
+
+        @torch.no_grad()
+        def lp(x):
+            x = np.asarray(x, float)
+            if np.any(np.abs(x[:self.nb]) > 30) or (self.fit_dz and abs(x[self.nb + 1]) > dz_max):
+                return -np.inf
+            xt = torch.as_tensor(x, dtype=torch.float64)
+            fr = self.sc.fractions(xt[:self.nb])
+            prior = sum(float(torch.log(fr[n]).sum()) for n in self.sc.free_nodes)
+            return -temper * float(self.nll(xt, data)) + prior
+        return lp
 
     def derived(self, res):
         """Branching fractions (flattened over free nodes), N, dz with
