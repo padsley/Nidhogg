@@ -35,18 +35,24 @@ class Scheme:
     """levels {id: Ex}, branches [(from, weight, to)], from = -1 is the
     entry (resonance) state at e_entry; level 0 is the ground state."""
 
-    def __init__(self, levels: dict, branches: list, e_entry: float):
+    def __init__(self, levels: dict, branches: list, e_entry: float, free=None):
+        """free: nodes whose branchings are fitted (default: every level with
+        >1 branch); the others stay at their given weights."""
         self.ex = dict(levels)
         self.ex[-1] = e_entry
         self.ex.setdefault(0, 0.0)
+        # levels without outgoing branches terminate the cascade (no gamma)
         self.nodes = sorted({b[0] for b in branches}, key=lambda n: -self.ex[n])
         self.out = {n: [(to, w) for f, w, to in branches if f == n] for n in self.nodes}
-        self.free_nodes = [n for n in self.nodes if len(self.out[n]) > 1]
+        self.free_nodes = [n for n in self.nodes if len(self.out[n]) > 1 and (free is None or n in free)]
+        self._fixed = {n: torch.tensor([w for _, w in self.out[n]], dtype=torch.float64)
+                       / sum(w for _, w in self.out[n]) for n in self.nodes}
         self.paths = []          # (gammas, [(node, branch index)])
         self._walk(-1, [], [])
 
     def _walk(self, node, gam, used):
-        if node == 0:
+        if node == 0 or node not in self.out:      # ground state, or a level whose decay emits no gamma
+            # (e.g. a 0+ -> 0+ E0 pair decay; levels listed without branches end the cascade silently)
             self.paths.append((sorted(gam, reverse=True), used))
             return
         for i, (to, _) in enumerate(self.out[node]):
@@ -62,8 +68,8 @@ class Scheme:
         fr, k = {}, 0
         for n in self.nodes:
             m = len(self.out[n])
-            if m == 1:
-                fr[n] = torch.ones(1, dtype=theta.dtype)
+            if n not in self.free_nodes:
+                fr[n] = self._fixed[n].to(theta.dtype)
             else:
                 fr[n] = torch.softmax(torch.cat([torch.zeros(1, dtype=theta.dtype), theta[k:k + m - 1]]), 0)
                 k += m - 1
@@ -79,7 +85,7 @@ class Scheme:
 
 
 # ------------------------------------------------------------- templates
-def smear_matrix(resp, crystal: int, nsub: int = 5) -> np.ndarray:
+def smear_matrix(resp, crystal: int, nsub: int = 5, res_scale: float = 1.0) -> np.ndarray:
     """R[i, j]: P(observed bin i | raw deposit uniform in source bin j)."""
     w = C_EDGES[1] - C_EDGES[0]
     R = np.zeros((len(CC), len(CC)))
@@ -90,18 +96,19 @@ def smear_matrix(resp, crystal: int, nsub: int = 5) -> np.ndarray:
         x = C_EDGES[:-1] + (s + 0.5) * w / nsub
         e = np.zeros((len(x), N_CRYSTALS))
         e[:, crystal] = x
-        sig = np.maximum(resp.sigma(e)[:, crystal], 1e-4)
+        sig = np.maximum(resp.sigma(e)[:, crystal] * res_scale, 1e-4)
         cdf = norm.cdf((C_EDGES[:, None] - x[None, :]) / sig[None, :])
         R += np.diff(cdf, axis=0) * thr[:, None] / nsub
     return R
 
 
 @torch.no_grad()
-def emulate(models, gammas, z, beta, p0, acc, batch=32):
-    """Ensemble mean and sd of head probabilities (without 'other') for
-    rows of (gammas (n,6), z (n,)). Returns {head: (mean, sd)}."""
+def emulate(models, gammas, z, beta, p0, acc, batch=32, res_scale=1.0, thr_shift=0.0):
+    """Per-member head probabilities (without 'other') for rows of
+    (gammas (n,6), z (n,)). Returns {head: (M, n, ...)}."""
     n = len(z)
-    ctx = encode_context(z, np.full(n, beta), np.full(n, p0), np.tile(acc, (n, 1)), np.ones(n), np.zeros(n))
+    ctx = encode_context(z, np.full(n, beta), np.full(n, p0), np.tile(acc, (n, 1)), np.full(n, res_scale),
+                         np.full(n, thr_shift))
     per = {h: [] for h in HEADS}
     for m in models:
         acc_h = {h: [] for h in HEADS}
@@ -111,7 +118,7 @@ def emulate(models, gammas, z, beta, p0, acc, batch=32):
                 acc_h[h].append(torch.exp(o[h])[..., :-1].numpy())
         for h in HEADS:
             per[h].append(np.concatenate(acc_h[h]))
-    return {h: (np.mean(v, 0), np.std(v, 0)) for h, v in per.items()}
+    return {h: np.stack(v) for h, v in per.items()}          # (M, n, ...)
 
 
 class Templates:
@@ -119,21 +126,21 @@ class Templates:
     fixed beta, p0, acceptance, on z nodes; per_crystal is smeared to the
     observed-energy binning with the response."""
 
-    def __init__(self, models, scheme: Scheme, z_nodes, beta, p0, acc, resp):
+    def __init__(self, models, scheme: Scheme, z_nodes, beta, p0, acc, resp, res_scale=1.0, thr_shift=0.0):
         self.z = np.asarray(z_nodes, float)
         nP, nZ = len(scheme.paths), len(self.z)
         g = np.zeros((nP * nZ, 6), np.float32)
         for p, (gam, _) in enumerate(scheme.paths):
             g[p * nZ:(p + 1) * nZ, :len(gam)] = gam
-        out = emulate(models, g, np.tile(self.z, nP), beta, p0, acc)
-        R = np.stack([smear_matrix(resp, c) for c in range(N_CRYSTALS)])        # (30, obs, raw)
-        self.T, self.S = {}, {}
-        for h, (mu, sd) in out.items():
+        out = emulate(models, g, np.tile(self.z, nP), beta, p0, acc, res_scale=res_scale, thr_shift=thr_shift)
+        R = np.stack([smear_matrix(resp, c, res_scale=res_scale) for c in range(N_CRYSTALS)])        # (30, obs, raw)
+        self.T, self.Tm = {}, {}
+        for h, v in out.items():                                           # v: (M, n, ...)
             if h == "per_crystal":
-                mu = np.einsum("cij,ncj->nci", R, mu)
-                sd = np.sqrt(np.einsum("cij,ncj->nci", R**2, sd**2))
-            self.T[h] = torch.tensor(mu.reshape(nP, nZ, *mu.shape[1:]), dtype=torch.float64)
-            self.S[h] = torch.tensor(sd.reshape(nP, nZ, *sd.shape[1:]), dtype=torch.float64)
+                v = np.einsum("cij,mncj->mnci", R, v)
+            v = v.reshape(v.shape[0], nP, nZ, *v.shape[2:])
+            self.Tm[h] = torch.tensor(v, dtype=torch.float64)              # per member
+            self.T[h] = self.Tm[h].mean(0)
 
 
 def default_bin_masks(e_min=0.5, pc_min=0.3) -> dict:
@@ -146,8 +153,17 @@ def default_bin_masks(e_min=0.5, pc_min=0.3) -> dict:
 class Fitter:
     """Parameters: [branching logits..., log N, dz]."""
 
-    def __init__(self, scheme: Scheme, templates: Templates, z_weights, heads, masks=None, fit_dz=True):
+    def __init__(self, scheme: Scheme, templates: Templates, z_weights, heads, masks=None, fit_dz=True,
+                 kappa=None, err_scale=1.0, shape_only=()):
+        """kappa: {head: scale} -> negative-binomial likelihood with variance
+        mu + (kappa * ensemble sd of mu)^2 (emulator uncertainty, scale
+        calibrated on validation runs). err_scale: multiplies the returned
+        covariance by err_scale^2 (residual over-confidence from heads that
+        share events, calibrated by closure tests)."""
         self.sc, self.tp, self.heads = scheme, templates, list(heads)
+        self.shape_only = set(shape_only)     # heads normalised to the data (multinomial): shape information only
+        self.kappa = kappa or {}
+        self.err_scale = err_scale
         self.pz = torch.tensor(np.asarray(z_weights, float) / np.sum(z_weights), dtype=torch.float64)
         self.masks = default_bin_masks() if masks is None else masks
         self.fit_dz = fit_dz
@@ -162,19 +178,36 @@ class Fitter:
         p = self.pz[i] * (1 - w) + self.pz[(i + 1).clamp(max=len(z) - 1)] * w
         return p / p.sum()
 
-    def mu(self, x):
+    def mu(self, x, members=False):
         th, logN = x[:self.nb], x[self.nb]
         dz = x[self.nb + 1] if self.fit_dz else torch.zeros((), dtype=x.dtype)
         P = self.sc.path_probs(th)
         w = self.z_weights(dz)
+        if members:
+            return {h: torch.exp(logN) * torch.einsum("p,z,mpz...->m...", P, w, self.tp.Tm[h]) for h in self.heads}
         return {h: torch.exp(logN) * torch.einsum("p,z,pz...->...", P, w, self.tp.T[h]) for h in self.heads}
 
     def nll(self, x, data):
-        mu, tot = self.mu(x), 0.0
+        if self.kappa:
+            mm = self.mu(x, members=True)
+            mu = {h: v.mean(0) for h, v in mm.items()}
+        else:
+            mu = self.mu(x)
+        tot = 0.0
         for h in self.heads:
             m, n = mu[h].clamp(min=1e-12), data[h]
-            t = m - n * torch.log(m)
             msk = self.masks.get(h)
+            if h in self.shape_only:
+                sel = (lambda v: v[msk]) if msk is not None else (lambda v: v)
+                m = m * (sel(n).sum() / sel(m).sum())
+            k = self.kappa.get(h, 0.0)
+            if k > 0:
+                # negative binomial, var = m + s^2, s = kappa * ensemble sd; r = m^2 / s^2
+                s2 = (k ** 2) * mm[h].var(0, unbiased=True) + 1e-12
+                r = (m ** 2 / s2).clamp(min=1e-6, max=1e12)
+                t = -(torch.lgamma(n + r) - torch.lgamma(r) + r * torch.log(r / (r + m)) + n * torch.log(m / (r + m)))
+            else:
+                t = m - n * torch.log(m)
             tot = tot + (t[msk].sum() if msk is not None else t.sum())
         return tot
 
@@ -197,7 +230,7 @@ class Fitter:
         x = torch.tensor(r.x, dtype=torch.float64)
         H = torch.autograd.functional.hessian(lambda y: self.nll(y, data), x).numpy()
         try:
-            cov = np.linalg.inv(H)
+            cov = np.linalg.inv(H) * self.err_scale ** 2
         except np.linalg.LinAlgError:
             cov = np.full((npar, npar), np.nan)
         return dict(x=r.x, cov=cov, nll=float(r.fun), ok=bool(r.success), at_bound=self._at_bound(r.x, bounds))

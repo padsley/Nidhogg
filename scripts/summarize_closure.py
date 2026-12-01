@@ -59,6 +59,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("closure_dir")
     ap.add_argument("--by-reaction", action="store_true")
+    ap.add_argument("--calibrate", action="store_true",
+                    help="derive an error scale per head set (robust width of branching and dz pulls) on the "
+                         "z+2.5 runs, apply it to the z-2.5 runs and report those")
+    ap.add_argument("--scales-out", default=None)
     a = ap.parse_args()
     runs = [json.load(open(f)) for f in sorted(glob.glob(os.path.join(a.closure_dir, "*.json")))]
     allf, byrx = [], defaultdict(list)
@@ -67,6 +71,27 @@ def main() -> int:
             f["run"] = r["run"]
         allf += r["fits"]
         byrx[r["run"].split("_")[0]] += r["fits"]
+    if a.calibrate:
+        cal = [f for f in allf if "_z+" in f["run"]]
+        test = [f for f in allf if "_z-" in f["run"]]
+        scales = {}
+        for st in SETS:
+            p = []
+            for f in cal:
+                v, e, t = map(np.asarray, (f["val"], f["err"], f["truth"]))
+                if f["set"] != st or not f["ok"] or f["at_bound"] or not np.all(np.isfinite(e)) or np.any(e <= 0):
+                    continue
+                nb = len(v) - 2
+                p += list(((v - t) / e)[:nb]) + [v[nb + 1] / e[nb + 1]]     # branchings + dz (not N: fixed n)
+            p = np.asarray(p)
+            scales[st] = float(1.4826 * np.median(np.abs(p - np.median(p))))
+        print("error scales (calibrated on z+2.5 runs):", {k: round(v, 3) for k, v in scales.items()})
+        for f in test:
+            f["err"] = (np.asarray(f["err"]) * scales[f["set"]]).tolist()
+        if a.scales_out:
+            json.dump(scales, open(a.scales_out, "w"), indent=1)
+        summarize(test, None, "z-2.5 runs, errors scaled")
+        return 0
     summarize(allf, None, f"all {len(runs)} runs")
     if a.by_reaction:
         for rx, f in sorted(byrx.items()):

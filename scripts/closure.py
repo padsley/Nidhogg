@@ -53,6 +53,7 @@ def main() -> int:
     ap.add_argument("--sizes", type=int, nargs="+", default=[300, 1000, 3000, 10000])
     ap.add_argument("--response", default=os.path.join(HERE, "..", "responses", "s1805.yaml"))
     ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--kappa", default=None, help="JSON from calibrate_emu_var.py -> emulator-variance likelihood")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     t0 = time.time()
@@ -78,7 +79,8 @@ def main() -> int:
           flush=True)
     truth = np.concatenate([tf[n] for n in sc.free_nodes])
     ps = np.load(os.path.join(a.pseudo, a.run + ".npz"))
-    fitters = {k: Fitter(sc, tp, vh["z_hist"], heads) for k, heads in HEAD_SETS.items()}
+    kappa = json.load(open(a.kappa))["kappa"] if a.kappa else None
+    fitters = {k: Fitter(sc, tp, vh["z_hist"], heads, kappa=kappa) for k, heads in HEAD_SETS.items()}
     res = dict(run=a.run, free_nodes=[int(n) for n in sc.free_nodes],
                labels=[f"b{n}->{sc.out[n][i][0]}" for n in sc.free_nodes for i in range(len(sc.out[n]))]
                + ["N", "dz"], fits=[])
